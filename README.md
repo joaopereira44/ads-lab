@@ -31,9 +31,24 @@ node --env-file=.env run.mjs --url "<URL da Ad Library>" --name <slug> --limit 3
 ```
 
 - `--apify-run <id>` reaproveita uma coleta ja paga (nao cobra de novo).
+- `--fonte auto` (padrao) tenta a Apify e, se ela falhar (sem credito, sem token), coleta pelo Chrome
+  ou Edge instalado. `--fonte navegador` vai direto ao navegador; `--fonte apify` nunca troca.
+  `--visivel` abre a janela do Chrome em vez de rodar escondido.
 - Rodar de novo com o mesmo `--name` retoma de onde parou; transcricao e Jev ficam em cache.
 - Saida: `data/runs/<slug>/run.json` e `data/runs/<slug>/report.html` (relatorio estatico, tambem em `/report/<slug>` no painel).
 - A coleta iniciada fica em `scrape.json`: pausar ou cair durante a coleta nunca cobra a Apify duas vezes.
+
+### Coleta pelo navegador (sem Apify)
+
+`lib/adlibrary.mjs` abre a busca da Ad Library num Chrome de perfil limpo, sem login, e rola a
+pagina. Guarda o que a propria pagina recebeu: a primeira leva vem no HTML, as seguintes em
+`/api/graphql/`. Cada anuncio e o mesmo objeto que o actor da Apify devolve, entao o resto do
+pipeline nao muda. Mesma ordem (ranking de impressoes, todos os paises, se a URL nao disser outro).
+
+- Cerca de 120 anuncios em 30 s. Sem custo.
+- Nao entra em conta e nao resolve desafio: se a Meta nao entregar a pagina, a coleta para e avisa.
+- Coleta automatizada vai contra os termos da Meta; o risco e o IP ser barrado por um tempo.
+  Use para pesquisa, no volume de uma pesquisa.
 
 ### Funil do destino (prototipo)
 

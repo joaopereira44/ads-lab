@@ -5,6 +5,8 @@
 //   node --env-file=.env run.mjs --name victor-molinn                       (resume an existing run)
 //   add --funil to also portrait each ad destination (flow, tracking, checkout) and diff it with the last one.
 //   add --dry-run to check keys and the plan without spending anything.
+//   --fonte auto (default) tries Apify and falls back to a local Chrome when it fails (no credit, no token);
+//   --fonte navegador skips Apify; --fonte apify never falls back. --visivel opens the Chrome window.
 import {mkdir,readFile,writeFile,rename} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -15,9 +17,11 @@ import {cacheKey,VERSION} from './lib/schema.mjs';
 import {groupCreatives,fingerprint} from './lib/data.mjs';
 import {writeReport} from './lib/report.mjs';
 import {runFunnel,latestFunnel,findChrome} from './lib/funnel.mjs';
+import {collectAds} from './lib/adlibrary.mjs';
 
 const ROOT=dirname(fileURLToPath(import.meta.url));
-const {values:o}=parseArgs({options:{url:{type:'string'},name:{type:'string'},'apify-run':{type:'string'},limit:{type:'string',default:'300'},budget:{type:'string',default:'0.5'},concurrency:{type:'string',default:'4'},language:{type:'string',default:'pt'},'dry-run':{type:'boolean',default:false},status:{type:'string',default:'active'},funil:{type:'boolean',default:false},'funil-max':{type:'string',default:'3'}}});
+const {values:o}=parseArgs({options:{url:{type:'string'},name:{type:'string'},'apify-run':{type:'string'},limit:{type:'string',default:'300'},budget:{type:'string',default:'0.5'},concurrency:{type:'string',default:'4'},language:{type:'string',default:'pt'},'dry-run':{type:'boolean',default:false},status:{type:'string',default:'active'},funil:{type:'boolean',default:false},'funil-max':{type:'string',default:'3'},fonte:{type:'string',default:'auto'},visivel:{type:'boolean',default:false}}});
+if(!['auto','apify','navegador'].includes(o.fonte))throw new Error('--fonte e auto, apify ou navegador');
 if(!o.name||!/^[a-z0-9-]{2,60}$/.test(o.name))throw new Error('--name em kebab-case e obrigatorio (ex.: victor-molinn)');
 const env=process.env,provider=env.TRANSCRIPTION_PROVIDER||'groq';
 providers.setJevProvider(env.JEV_PROVIDER||'typesafe');
@@ -29,26 +33,36 @@ const readJSON=async path=>{try{return JSON.parse(await readFile(path,'utf8'));}
 const log=(...a)=>console.log(new Date().toISOString().slice(11,19),...a);
 
 if(o['dry-run']){
- for(const [name,key] of [['apify',keys.apify],[provider,keys.transcribe],['jev',keys.jev]]){const r=await providers.checkProvider(name==='groq'||name==='fireworks'?name:name,key);log(name,r.verified?'ok':`FALHOU ${r.error||'sem chave'}`);}
+ if(o.fonte!=='apify')log('chrome (coleta sem Apify)',await findChrome()||'NAO ENCONTRADO (defina CHROME_PATH)');
+ for(const [name,key] of [...(o.fonte==='navegador'?[]:[['apify',keys.apify]]),[provider,keys.transcribe],['jev',keys.jev]]){const r=await providers.checkProvider(name==='groq'||name==='fireworks'?name:name,key);log(name,r.verified?'ok':`FALHOU ${r.error||'sem chave'}`);}
  if(o.funil){const chrome=await findChrome();log('chrome',chrome||'NAO ENCONTRADO (defina CHROME_PATH); o funil sai sem a rede');}
- log('Plano:',o.url?`coletar ate ${o.limit} anuncios (teto US$ ${o.budget})`:o['apify-run']?`reaproveitar run ${o['apify-run']}`:'retomar run existente');process.exit(0);
+ log('Plano:',o.url?`coletar ate ${o.limit} anuncios (${o.fonte==='navegador'?'navegador, sem custo':o.fonte==='apify'?`Apify, teto US$ ${o.budget}`:`Apify com teto US$ ${o.budget}; sem credito, navegador`})`:o['apify-run']?`reaproveitar run ${o['apify-run']}`:'retomar run existente');process.exit(0);
 }
 
 // 1. Collect (or reuse) the raw Ad Library rows.
 let run=await readJSON(join(dir,'run.json'));
 let raw=await readJSON(join(dir,'raw.json'));
 if(!raw){
- let scrape;
+ let scrape=null;
  // A started scrape is remembered so a pause or crash never pays Apify twice.
  const started=(await readJSON(join(dir,'scrape.json')))?.id;
- if(o['apify-run']||started)scrape=await providers.pollScrape(o['apify-run']||started,keys.apify);
- else{if(!o.url)throw new Error('Passe --url, --apify-run ou retome um run existente');scrape=await providers.startScrape({url:o.url,limit:Number(o.limit),budget:Number(o.budget),activeStatus:o.status},keys.apify);await atomic(join(dir,'scrape.json'),{id:scrape.id,url:o.url});log('Apify iniciado',scrape.id);}
- log('Coletando anuncios na Apify');
- while(!['SUCCEEDED','FAILED','ABORTED','TIMED-OUT'].includes(scrape.status)){await providers.delay(5000);scrape=await providers.pollScrape(scrape.id,keys.apify);}
- raw=await providers.dataset(scrape.defaultDatasetId,keys.apify,Number(o.limit)+50);
- if(!raw.length)throw new Error(`Apify nao devolveu anuncios (${scrape.status})`);
+ const viaApify=o['apify-run']||started||o.fonte==='apify'||(o.fonte==='auto'&&keys.apify);
+ if(viaApify)try{
+  if(o['apify-run']||started)scrape=await providers.pollScrape(o['apify-run']||started,keys.apify);
+  else{if(!o.url)throw new Error('Passe --url, --apify-run ou retome um run existente');scrape=await providers.startScrape({url:o.url,limit:Number(o.limit),budget:Number(o.budget),activeStatus:o.status},keys.apify);await atomic(join(dir,'scrape.json'),{id:scrape.id,url:o.url});log('Apify iniciado',scrape.id);}
+  log('Coletando anuncios na Apify');
+  while(!['SUCCEEDED','FAILED','ABORTED','TIMED-OUT'].includes(scrape.status)){await providers.delay(5000);scrape=await providers.pollScrape(scrape.id,keys.apify);}
+  raw=await providers.dataset(scrape.defaultDatasetId,keys.apify,Number(o.limit)+50);
+  if(!raw.length)throw new Error(`Apify nao devolveu anuncios (${scrape.status})`);
+ }catch(e){if(o.fonte==='apify'||o['apify-run'])throw e;log(`Apify falhou: ${e.message}`);raw=null;scrape=null;}
+ if(!raw){
+  const url=o.url||(await readJSON(join(dir,'scrape.json')))?.url;if(!url)throw new Error('Passe --url para coletar pelo navegador');
+  log('Coletando anuncios pelo navegador (sem custo)');
+  raw=await collectAds(url,{limit:Number(o.limit),status:o.status,headless:!o.visivel,log});
+  if(!raw.length)throw new Error('O navegador nao achou anuncios nessa busca');
+ }
  await atomic(join(dir,'raw.json'),raw);
- run={name:o.name,pageName:raw[0]?.page_name||raw[0]?.snapshot?.page_name||o.name,url:o.url||raw[0]?.url||'',apifyRun:scrape.id,apifyUsd:scrape.usageTotalUsd??null,collectedAt:new Date().toISOString(),schemaVersion:VERSION,creatives:groupCreatives(raw)};
+ run={name:o.name,pageName:raw[0]?.page_name||raw[0]?.snapshot?.page_name||o.name,url:o.url||raw[0]?.url||'',source:scrape?'apify':'navegador',apifyRun:scrape?.id||null,apifyUsd:scrape?scrape.usageTotalUsd??null:0,collectedAt:new Date().toISOString(),schemaVersion:VERSION,creatives:groupCreatives(raw)};
  await atomic(join(dir,'run.json'),run);log(`${raw.length} anuncios, ${run.creatives.length} criativos`);
 }
 run.pageName||=raw[0]?.page_name||o.name;
